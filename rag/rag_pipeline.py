@@ -1,6 +1,7 @@
 
 import re
 from typing import Callable, Dict, List
+from rag.citation_validator import CitationValidator
 
 from rag.retriever import ScientificRetriever
 
@@ -23,6 +24,7 @@ class ScientificRAG:
     ):
         self.retriever = retriever
         self.generate = generate
+        self.citation_validator = CitationValidator()
 
     # 1. BUILD AN EVIDENCE-GROUNDED PROMPT
     def build_prompt(
@@ -126,11 +128,16 @@ Provide:
             papers[number - 1]
             for number in sorted(cited_numbers)
         ]
+        citation_validation = self.citation_validator.validate(
+            response,
+            papers
+        )
 
         return {
             "query": query,
             "answer": response,
             "sources": papers,
             "cited_sources": cited_sources,
+            "citation_validation": citation_validation,
             "status": "generated",
         }
