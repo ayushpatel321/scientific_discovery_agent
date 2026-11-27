@@ -5,3 +5,24 @@ __pycache__/
 generated_experiment.py
 outputs/
 
+
+# Python Virtual Environment
+venv/
+__pycache__/
+*.pyc
+
+# Environment Variables
+.env
+
+# macOS
+.DS_Store
+
+# Project Data
+data/raw/
+data/processed/
+
+# Logs
+logs/
+
+# Jupyter
+.ipynb_checkpoints/

@@ -1,5 +1,11 @@
+
 langgraph
 langchain-groq
 langchain-ollama
 arxiv
 requests
+requests
+feedparser
+biopython
+python-dotenv
+
