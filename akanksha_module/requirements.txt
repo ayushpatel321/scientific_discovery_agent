@@ -1,0 +1,8 @@
+pymupdf
+pdfplumber
+pandas
+numpy
+scipy
+pillow
+opencv-python
+pytest
