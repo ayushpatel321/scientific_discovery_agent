@@ -13,7 +13,7 @@ pymilvus
 numpy
 scikit-learn
 scipy
-# --- akanksha_module dependencies ---
+streamlit
 pymupdf
 pdfplumber
 pillow
