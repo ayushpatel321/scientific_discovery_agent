@@ -5,7 +5,7 @@ import sys
 import json
 import hashlib
 from typing import TypedDict
-
+from rag.literature_service import research_literature
 import arxiv
 import requests
 from langgraph.graph import StateGraph, END
@@ -184,14 +184,29 @@ def _lang_instruction(user_text: str) -> str:
 def literature_reviewer(state: State) -> dict:
     print("[1/3] Literature Reviewer chal raha hai...")
     if not state.get("force_research") and not _is_research_topic(state["topic"]):
-        print("   (ye research topic nahi lagta -> seedha jawab)")
+        print("  (ye research topic nahi lagta -> seedha jawab)")
         return {"query": "", "mode": "general", "papers": ""}
 
     query = _make_query(state["topic"])
-    print(f"   Search keywords: {query}")
+    print(f"  Search keywords: {query}")
+
+    
+    try:
+        result = research_literature(query, top_k=5)
+        if result["status"] != "no_evidence":
+            summary = result["literature_summary"]
+            papers_text = "\n---\n".join(str(s) for s in result["sources"])
+            print(f"  RAG se evidence mila (citations valid: {result['citations_valid']})")
+            return {"query": query, "mode": "research",
+                    "papers": papers_text, "summary": summary}
+        print("  (RAG me evidence nahi mila -> purane tarike pe fallback)")
+    except Exception as e:
+        print(f"  (RAG fail: {e} -> purane tarike pe fallback)")
+
+   
     papers = fetch_papers(query)
     if len(papers) < MIN_PAPERS:
-        print(f"   (sirf {len(papers)} paper mile, kam se kam {MIN_PAPERS} chahiye)")
+        print(f"  (sirf {len(papers)} paper mile, kam se kam {MIN_PAPERS} chahiye)")
         return {"query": query, "mode": "general", "papers": ""}
 
     papers_text = "\n---\n".join(papers)
@@ -200,12 +215,10 @@ def literature_reviewer(state: State) -> dict:
         "(one per paper, max 2 lines each, include the paper ID or title). "
         "Then add 3 short bullets titled 'Open problems'. "
         "No introduction, no closing paragraph. "
-        + _lang_instruction(state["topic"])
-        + "\n\n" + papers_text
+        + _lang_instruction(state["topic"]) + "\n\n" + papers_text
     )
     summary = llm.invoke(prompt).content
     return {"query": query, "mode": "research", "papers": papers_text, "summary": summary}
-
 
 # ---------- Agent 2: Hypothesis Generator ----------
 def hypothesis_generator(state: State) -> dict:

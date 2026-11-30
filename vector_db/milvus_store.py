@@ -142,6 +142,7 @@ class MilvusStore:
             if source not in ("arxiv", "pubmed"):
                 raise ValueError("Unsupported source")
             expression = f'source == "{source}"'
+        self.client.load_collection(self.collection_name)
 
         results = self.client.search(
             collection_name=self.collection_name,

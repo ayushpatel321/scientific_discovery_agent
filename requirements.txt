@@ -1,4 +1,4 @@
-
+openai
 langgraph
 langchain-groq
 langchain-ollama
@@ -8,4 +8,6 @@ requests
 feedparser
 biopython
 python-dotenv
-
+sentence-transformers
+pymilvus
+pymilvus[milvus_lite]
