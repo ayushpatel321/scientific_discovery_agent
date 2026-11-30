@@ -5,15 +5,27 @@ import sys
 import json
 import hashlib
 from typing import TypedDict
-from rag.literature_service import research_literature
+from rag.literature_service import research_literature as _research_literature_fn
+from rag.literature_service import LiteratureService as _LiteratureService
 import arxiv
 import requests
 from langgraph.graph import StateGraph, END
+
+# Akanksha Module — PDF parsing, figure extraction, statistical critic
+try:
+    from akanksha_module.main import run_pipeline as _run_pdf_pipeline
+    from akanksha_module.critic_agent import validate_findings as _validate_findings
+    _AKANKSHA_AVAILABLE = True
+except ImportError as _e:
+    print(f"[WARNING] akanksha_module import fail: {_e}. PDF analysis disabled.")
+    _AKANKSHA_AVAILABLE = False
 
 USE_OLLAMA = False  # True karo agar Ollama use kar rahe ho
 USE_CACHE = True    # naya topic/fix test karte waqt False kar do
 _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 _OUT_DIR = os.path.join(_BASE_DIR, "outputs")
+_CACHE_DIR = os.path.join(_BASE_DIR, "cache")
+os.makedirs(_CACHE_DIR, exist_ok=True)
 MIN_PAPERS = 3      # isse kam on-topic papers mile to research mode nahi chalega
 
 
@@ -38,28 +50,43 @@ def get_llm():
         return ChatOllama(model="llama3.2")
     from langchain_groq import ChatGroq
     return ChatGroq(
-        model="openai/gpt-oss-120b",
+        model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
         temperature=0.3,
         max_tokens=8000,
-        reasoning_effort="low",
     )
 
 
 llm = get_llm()
 
+# Singleton LiteratureService — ek baar init hoga, har query pe naya connection nahi banega
+_lit_service = None
+
+def _get_lit_service():
+    global _lit_service
+    if _lit_service is None:
+        try:
+            _lit_service = _LiteratureService()
+        except Exception as e:
+            print(f"  (LiteratureService init fail: {e})")
+    return _lit_service
+
 
 # ---------- Shared State (agents ke beech data yahin se guzarta hai) ----------
 class State(TypedDict, total=False):
-    topic: str         # user ne jo likha (kisi bhi bhasha mein)
-    query: str         # English search keywords
-    want_code: bool    # experiment code chahiye ya nahi
-    force_research: bool  # "research:" likhne par zabardasti research mode
-    mode: str          # "research" (papers mile) ya "general" (papers nahi mile)
-    papers: str        # raw papers (title + abstract + id)
-    summary: str       # Reviewer ka output
-    hypothesis: str    # Hypothesis Generator ka output
-    code: str          # Code Executor ka output
-    answer: str        # General answer (jab papers na mile)
+    topic: str              # user ne jo likha (kisi bhi bhasha mein)
+    query: str              # English search keywords
+    want_code: bool         # experiment code chahiye ya nahi
+    force_research: bool    # "research:" likhne par zabardasti research mode
+    mode: str               # "research" (papers mile) ya "general" (papers nahi mile)
+    papers: str             # raw papers (title + abstract + id)
+    summary: str            # Reviewer ka output
+    hypothesis: str         # Hypothesis Generator ka output
+    code: str               # Code Executor ka output
+    answer: str             # General answer (jab papers na mile)
+    # --- Akanksha Module fields ---
+    pdf_path: str           # PDF file path (agar user ne diya)
+    pdf_report: dict        # akanksha_module ka full pipeline report
+    pdf_summary: str        # PDF findings ka human-readable summary
 
 
 def _slugify(text: str) -> str:
@@ -109,9 +136,8 @@ def _on_topic(papers, topic):
 
 
 def fetch_papers(topic: str, n: int = 5):
-    cache_file = os.path.join(_BASE_DIR, f"cache_{hashlib.md5(topic.encode()).hexdigest()[:8]}.json")
+    cache_file = os.path.join(_CACHE_DIR, f"cache_{hashlib.md5(topic.encode()).hexdigest()[:8]}.json")
     if USE_CACHE and os.path.exists(cache_file):
-        print("   (cache se papers load kiye)")
         with open(cache_file, encoding="utf-8") as f:
             papers = json.load(f)
     else:
@@ -124,23 +150,19 @@ def fetch_papers(topic: str, n: int = 5):
             raw = [f"ID: {r.entry_id}\nTitle: {r.title}\nAbstract: {r.summary}\n"
                    for r in client.results(search)]
             papers = _on_topic(raw, topic)[:n]
-        except Exception as e:
-            print(f"   (arXiv failed: {e})")
+        except Exception:
+            pass
 
         if len(papers) < MIN_PAPERS:
-            print("   (arXiv se kaam ke papers nahi mile -> OpenAlex fallback)")
             try:
                 papers = _on_topic(_fetch_from_openalex(topic, 25), topic)[:n]
-            except Exception as e:
-                print(f"   (OpenAlex bhi fail: {e})")
+            except Exception:
+                pass
 
         if papers:  # khali list kabhi cache nahi hoti
             with open(cache_file, "w", encoding="utf-8") as f:
                 json.dump(papers, f)
 
-    print(f"   {len(papers)} on-topic papers mile:")
-    for p in papers:
-        print("   -", p.split("\n")[1])
     return papers
 
 
@@ -182,31 +204,24 @@ def _lang_instruction(user_text: str) -> str:
 
 # ---------- Agent 1: Literature Reviewer ----------
 def literature_reviewer(state: State) -> dict:
-    print("[1/3] Literature Reviewer chal raha hai...")
     if not state.get("force_research") and not _is_research_topic(state["topic"]):
-        print("  (ye research topic nahi lagta -> seedha jawab)")
         return {"query": "", "mode": "general", "papers": ""}
 
     query = _make_query(state["topic"])
-    print(f"  Search keywords: {query}")
 
-    
     try:
-        result = research_literature(query, top_k=5)
-        if result["status"] != "no_evidence":
+        svc = _get_lit_service()
+        result = svc.research_literature(query, top_k=5) if svc else None
+        if result and result["status"] != "no_evidence":
             summary = result["literature_summary"]
             papers_text = "\n---\n".join(str(s) for s in result["sources"])
-            print(f"  RAG se evidence mila (citations valid: {result['citations_valid']})")
             return {"query": query, "mode": "research",
                     "papers": papers_text, "summary": summary}
-        print("  (RAG me evidence nahi mila -> purane tarike pe fallback)")
-    except Exception as e:
-        print(f"  (RAG fail: {e} -> purane tarike pe fallback)")
+    except Exception:
+        pass
 
-   
     papers = fetch_papers(query)
     if len(papers) < MIN_PAPERS:
-        print(f"  (sirf {len(papers)} paper mile, kam se kam {MIN_PAPERS} chahiye)")
         return {"query": query, "mode": "general", "papers": ""}
 
     papers_text = "\n---\n".join(papers)
@@ -222,7 +237,6 @@ def literature_reviewer(state: State) -> dict:
 
 # ---------- Agent 2: Hypothesis Generator ----------
 def hypothesis_generator(state: State) -> dict:
-    print("[2/3] Hypothesis Generator chal raha hai...")
     prompt = (
         "You are a research scientist. Based ONLY on this literature summary, "
         "propose ONE novel, testable hypothesis that can be checked with a small "
@@ -238,7 +252,6 @@ def hypothesis_generator(state: State) -> dict:
 
 # ---------- Agent 3: Code Executor (abhi sirf code likhta hai) ----------
 def code_executor(state: State) -> dict:
-    print("[3/3] Code Executor chal raha hai...")
     prompt = (
         "Write a single self-contained Python script (numpy/pandas/scikit-learn/scipy only) "
         "that tests the hypothesis below on synthetic data and prints the results. "
@@ -254,6 +267,66 @@ def code_executor(state: State) -> dict:
     with open(os.path.join(_topic_dir(state["topic"]), "experiment.py"), "w", encoding="utf-8") as f:
         f.write(code)
     return {"code": code}
+
+
+# ---------- Agent 4 (Akanksha): PDF Analyzer ----------
+def pdf_analyzer(state: State) -> dict:
+    """Parse a local PDF, extract figures and validate statistical findings."""
+    pdf_path = state.get("pdf_path", "").strip()
+    if not pdf_path or not os.path.isfile(pdf_path):
+        print("[PDF] pdf_path missing ya file nahi mili — PDF analysis skip.")
+        return {"pdf_report": {}, "pdf_summary": ""}
+
+    if not _AKANKSHA_AVAILABLE:
+        print("[PDF] akanksha_module install nahi hai — pip install pymupdf pdfplumber pillow")
+        return {"pdf_report": {}, "pdf_summary": ""}
+
+    print(f"[PDF] Akanksha module chal raha hai: {pdf_path}")
+    folder = _topic_dir(state.get("topic", "pdf_analysis"))
+    charts_dir = os.path.join(folder, "charts")
+    report_path = os.path.join(folder, "pdf_report.json")
+
+    try:
+        report = _run_pdf_pipeline(
+            pdf_path=pdf_path,
+            output_path=report_path,
+            charts_dir=charts_dir,
+        )
+    except FileNotFoundError as exc:
+        print(f"[PDF] File nahi mili: {exc}")
+        return {"pdf_report": {"status": "error", "error": str(exc)}, "pdf_summary": ""}
+    except Exception as exc:
+        print(f"[PDF] Pipeline fail: {exc}")
+        return {"pdf_report": {"status": "error", "error": str(exc)}, "pdf_summary": ""}
+
+    # Human-readable summary banao
+    pdf_info = report.get("pdf", {})
+    critic_info = report.get("statistical_critic", {})
+    figures_info = report.get("figures", {})
+
+    total_pages = pdf_info.get("total_pages", 0)
+    p_values = pdf_info.get("p_values", [])
+    cis = pdf_info.get("confidence_intervals", [])
+    n_figures = len(figures_info.get("figures", []))
+    critic_status = critic_info.get("status", "unknown")
+    critic_warnings = [
+        r for r in critic_info.get("results", [])
+        if r.get("status") in ("warning", "invalid")
+    ]
+
+    lines = [
+        f"PDF: {os.path.basename(pdf_path)} ({total_pages} pages)",
+        f"Figures extracted: {n_figures}",
+        f"P-values found: {len(p_values)} — {', '.join(p_values[:5])}",
+        f"Confidence intervals: {len(cis)} — {', '.join(cis[:3])}",
+        f"Statistical critic: {critic_status} ({len(critic_warnings)} warnings)",
+    ]
+    if critic_warnings:
+        for w in critic_warnings[:3]:
+            lines.append(f"  ⚠ {w.get('explanation', '')}")
+    summary = "\n".join(lines)
+    print("[PDF] " + summary.replace("\n", "\n[PDF] "))
+    return {"pdf_report": report, "pdf_summary": summary}
 
 
 # ---------- Fallback: research mode nahi to seedha jawab ----------
@@ -274,17 +347,13 @@ def _wiki_context(search_text: str) -> tuple[str, str]:
             "titles": title, "format": "json"})
         page = next(iter(r2.json()["query"]["pages"].values()))
         return title, page.get("extract", "")[:3000]
-    except Exception as e:
-        print(f"   (Wikipedia fail: {e})")
+    except Exception:
         return "", ""
 
 
 def general_answer(state: State) -> dict:
-    print("[info] Seedha jawab de raha hoon (research papers use nahi hue)")
     query = state.get("query") or _make_query(state["topic"])
     title, context = _wiki_context(query)
-    if title:
-        print(f"   Wikipedia page mila: {title} (agar sawaal se unrelated lage to ignore karo)")
 
     prompt = (
         "Answer the user's request clearly, with short sections or bullets. "
@@ -317,6 +386,7 @@ graph.add_node("reviewer", literature_reviewer)
 graph.add_node("hypothesis", hypothesis_generator)
 graph.add_node("executor", code_executor)
 graph.add_node("general", general_answer)
+graph.add_node("pdf_analyzer", pdf_analyzer)   # Akanksha module
 
 graph.set_entry_point("reviewer")
 graph.add_conditional_edges("reviewer", _after_reviewer,
@@ -325,6 +395,8 @@ graph.add_conditional_edges("hypothesis", _after_hypothesis,
                             {"executor": "executor", "end": END})
 graph.add_edge("executor", END)
 graph.add_edge("general", END)
+# PDF analyzer runs independently (called separately via run_with_pdf)
+graph.add_edge("pdf_analyzer", END)
 
 app = graph.compile()
 
@@ -338,31 +410,49 @@ def _save(path: str, text: str):
         f.write(text)
 
 
-def handle(user_text: str):
+def handle(user_text: str, pdf_path: str = ""):
     force = user_text.lower().startswith("research:")
     if force:
         user_text = user_text[len("research:"):].strip()
-    want_code = input("Experiment code bhi chahiye? (y/n, default n): ").strip().lower() == "y"
-    result = app.invoke({"topic": user_text, "want_code": want_code, "force_research": force})
+    want_code = user_text.lower().startswith("code:")
+    if want_code:
+        user_text = user_text[len("code:"):].strip()
+        force = True
+
+    initial_state = {
+        "topic": user_text,
+        "want_code": want_code,
+        "force_research": force,
+    }
+    if pdf_path:
+        initial_state["pdf_path"] = pdf_path
+
+    result = app.invoke(initial_state)
     folder = _topic_dir(user_text)
 
+    # --- PDF analysis result print + save ---
+    if pdf_path and result.get("pdf_summary"):
+        print("\n" + result["pdf_summary"])
+        if result.get("pdf_report"):
+            _save(
+                os.path.join(folder, "pdf_report.json"),
+                json.dumps(result["pdf_report"], indent=2, ensure_ascii=False),
+            )
+
+    # --- Research pipeline output ---
     if result.get("mode") == "research":
         _save(os.path.join(folder, "summary.md"), result["summary"])
         _save(os.path.join(folder, "hypothesis.md"), result["hypothesis"])
-        print("\n===== RESEARCH SUMMARY =====\n" + result["summary"])
-        print("\n===== HYPOTHESIS =====\n" + result["hypothesis"])
-        saved = "summary.md, hypothesis.md" + (", experiment.py" if want_code else "")
+        print("\n" + result["summary"])
+        print("\n" + result["hypothesis"])
     else:
         _save(os.path.join(folder, "answer.md"), result["answer"])
-        print("\n===== ANSWER =====\n" + result["answer"])
-        saved = "answer.md"
-    print(f"\n(Saved in: outputs/{_slugify(user_text)}/ -> {saved})")
+        print("\n" + result["answer"])
 
 
 def main():
     print("=== Research Agent ===")
-    print("Kuch bhi poochho . Band karne ke liye 'exit' likho.")
-    print("Tip: research mode zabardasti chalane ke liye sawaal ke aage 'research:' likho.")
+    print("PDF analyse: 'pdf: <path>' | Research mode: 'research: <topic>' | Band karne ke liye: 'exit'")
     pending = " ".join(sys.argv[1:]).strip()
     while True:
         try:
@@ -373,7 +463,41 @@ def main():
             if text.lower() in EXIT_WORDS:
                 print("Bye!")
                 break
-            handle(text)
+
+            # PDF mode: "pdf: path/to/paper.pdf" (supports quotes and spaces in path)
+            pdf_path = ""
+            if text.lower().startswith("pdf:"):
+                raw_arg = text[4:].strip()
+                m_quoted = re.match(r'^["\'](.+?)["\'](?:\s+(.*))?$', raw_arg)
+                m_pdf = re.match(r'^(.+?\.pdf)(?:\s+(.*))?$', raw_arg, re.IGNORECASE)
+                if m_quoted:
+                    pdf_path = m_quoted.group(1).strip()
+                    topic_part = (m_quoted.group(2) or "").strip()
+                elif m_pdf:
+                    pdf_path = m_pdf.group(1).strip()
+                    topic_part = (m_pdf.group(2) or "").strip()
+                else:
+                    parts = raw_arg.split(None, 1)
+                    pdf_path = parts[0].strip("\"'") if parts else ""
+                    topic_part = parts[1].strip() if len(parts) > 1 else ""
+
+                text = topic_part or os.path.splitext(os.path.basename(pdf_path))[0] or "pdf_analysis"
+                if not _AKANKSHA_AVAILABLE:
+                    print("[PDF] akanksha_module available nahi hai (Global Python 3.14 use karein ya requirements.txt install karein).")
+                    continue
+                if pdf_path:
+                    pdf_result = pdf_analyzer({"topic": text, "pdf_path": pdf_path})
+                    folder = _topic_dir(text)
+                    if pdf_result.get("pdf_summary"):
+                        print("\n===== PDF ANALYSIS (Akanksha Module) =====")
+                        print(pdf_result["pdf_summary"])
+                        _save(
+                            os.path.join(folder, "pdf_report.json"),
+                            json.dumps(pdf_result["pdf_report"], indent=2, ensure_ascii=False),
+                        )
+                    continue
+
+            handle(text, pdf_path=pdf_path)
         except (KeyboardInterrupt, EOFError):
             print("\nBye!")
             break
