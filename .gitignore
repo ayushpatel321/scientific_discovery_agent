@@ -5,6 +5,7 @@ venv/
 __pycache__/
 generated_experiment.py
 outputs/
+cache/
 
 
 # Python Virtual Environment
